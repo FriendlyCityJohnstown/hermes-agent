@@ -143,6 +143,7 @@ def _snap(
     )
 
 
+
 # Official docs snapshot: models whose published pricing and cache semantics are
 # stable enough to encode exactly. Each snapshot is (provider, source_url,
 # pricing_version, {model-or-models: per-1M rates (input, output[, cache_read[,
@@ -217,6 +218,14 @@ _SNAPSHOTS: tuple[tuple[str, Optional[str], str, dict], ...] = (
     }),
     ("minimax", None, "minimax-pricing-2026-04", {"minimax-m2.7": ("0.30", "1.20")}),
     ("minimax-cn", None, "minimax-pricing-2026-04", {"minimax-m2.7": ("0.30", "1.20")}),
+    # MiniMax M3 direct-provider entries (the upstream Fireworks entry covers
+    # Fireworks-routed traffic; these cover direct provider: minimax / minimax-cn
+    # config which the live lookup keys off of via `provider_name in {"minimax",
+    # "minimax-cn"}`). Cache write rate: MiniMax bills cache writes at
+    # input-equivalent (1.0x), unlike Anthropic's 1.25x convention.
+    # Source: https://platform.minimax.io/docs/guides/pricing-token-plan
+    ("minimax", "https://platform.minimax.io/docs/guides/pricing-token-plan", "minimax-pricing-2026-08", {"minimax-m3": ("0.30", "1.20", "0.06", "0.30")}),
+    ("minimax-cn", "https://platform.minimax.io/docs/guides/pricing-token-plan", "minimax-pricing-2026-08", {"minimax-m3": ("0.30", "1.20", "0.06", "0.30")}),
     # Fireworks AI serverless (Standard tier) publishes a per-model cached_input
     # rate (→ cache_read) but no separate cache_write rate. Fast/turbo tiers are
     # exposed as accounts/fireworks/routers/<name>, so rsplit("/", 1) yields
