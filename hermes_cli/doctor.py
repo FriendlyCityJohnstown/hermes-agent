@@ -20,7 +20,7 @@ _env_path = get_env_path()
 load_hermes_dotenv(hermes_home=_env_path.parent, project_env=PROJECT_ROOT / ".env")
 
 from hermes_cli.colors import Colors, color
-from hermes_cli.doctor_report import Finding, _section, check_bool, check_info, doctor_check, warn_on_error
+from hermes_cli.doctor_report import Finding, _fail_and_issue, _section, check_bool, check_fail, check_info, check_ok, check_warn, doctor_check, warn_on_error
 from hermes_cli.doctor_connectivity import _has_healthy_oauth_fallback_for_apikey_provider, build_probes, run_probes
 from hermes_cli.doctor_tools import _safe_which
 
@@ -105,11 +105,118 @@ def _check_api_connectivity(should_fix: bool, f: Finding) -> None:
             f.issues.extend(r.issues)
 
 
+_UNNAMED_DIST = "<unnamed distribution>"
+
+
+def _scan_installed_distributions(
+    paths: list[str] | None = None,
+) -> tuple[list[tuple[str, str]], int]:
+    """Find installed distributions whose metadata is incomplete.
+
+    Returns ``(broken, total)`` where *broken* is a list of
+    ``(name, reason)``.  ``paths`` overrides the search path (tests only).
+    A distribution too damaged to name is reported as
+    :data:`_UNNAMED_DIST` with its path in the reason.
+
+    A half-installed distribution is one whose files are on disk but whose
+    ``.dist-info`` metadata is not: pip can then neither use it nor
+    uninstall it, so the environment cannot repair itself.  Importing the
+    module does not reliably detect this — the package directory is still
+    importable in some of these states — which is why the import probes
+    above cannot stand in for this check.
+    """
+    import importlib.metadata as _md
+
+    broken: list[tuple[str, str]] = []
+    try:
+        dists = list(_md.distributions() if paths is None
+                     else _md.distributions(path=paths))
+    except Exception:
+        return [], 0
+
+    for dist in dists:
+        path = getattr(dist, "_path", None)
+        where = f" at {path}" if path is not None else ""
+        try:
+            name = (dist.metadata["Name"] or "").strip()
+        except Exception:
+            # Keep the path in the *reason*, never in the name slot: the
+            # name is interpolated into a pip command, and a path there
+            # yields something the user cannot run.
+            broken.append((_UNNAMED_DIST, f"METADATA unreadable{where}"))
+            continue
+        if not name:
+            broken.append((_UNNAMED_DIST, f"METADATA missing Name{where}"))
+            continue
+        try:
+            record = dist.read_text("RECORD")
+        except Exception as exc:
+            broken.append((name, f"RECORD unreadable ({type(exc).__name__})"))
+            continue
+        if record is None and path is not None and str(path).endswith(".dist-info"):
+            # Only wheel installs (.dist-info) are guaranteed a RECORD.
+            # .egg-info / legacy / editable installs legitimately lack one,
+            # so restricting to .dist-info keeps this free of false alarms.
+            broken.append((name, "RECORD missing from .dist-info"))
+    return broken, len(dists)
+
+
+def _python_install_cmd_local() -> str:
+    """Local copy of the install command (mirrors hermes_cli.doctor_platform._python_install_cmd).
+
+    Kept here so ``_check_installed_distributions`` can be added to this module
+    without pulling in the platform module's transitive deps.
+    """
+    from hermes_constants import is_termux as _is_termux
+    return "python -m pip install" if _is_termux() else "uv pip install"
+
+
+@doctor_check()
+def _check_installed_distributions(should_fix: bool, f: Finding) -> None:
+    """Report half-installed distributions in the active environment."""
+    broken, total = _scan_installed_distributions()
+    if not total:
+        # Enumeration returned nothing. A working environment always has
+        # at least this package installed, so the likely causes are a
+        # failed importlib.metadata scan or an unreadable site-packages --
+        # neither of which is a clean bill of health.  Say so rather than
+        # skipping silently, which is the exact "All checks passed" blind
+        # spot this check exists to close.
+        check_warn(
+            "Installed package metadata",
+            "(no distributions found — could not enumerate the environment)",
+        )
+        return
+    if not broken:
+        check_ok("Installed package metadata", f"({total} distributions intact)")
+        return
+    for name, reason in sorted(broken)[:10]:
+        if name == _UNNAMED_DIST:
+            # No package name to reinstall by; point at the directory.
+            fix = ("Inspect that .dist-info directory and remove it, then "
+                   "reinstall the owning package")
+        else:
+            fix = f"Reinstall it: {_python_install_cmd_local()} --force-reinstall {name}"
+        _fail_and_issue(
+            f"Half-installed package: {name}",
+            f"({reason})",
+            fix,
+            f.issues,
+        )
+    if len(broken) > 10:
+        check_warn(
+            "Half-installed packages",
+            f"(+{len(broken) - 10} more not shown)",
+        )
+
+
 # Ordered (section title, check). None title = check prints its own header (or none); order is user-visible.
 DOCTOR_CHECKS = (
     ('Security Advisories', _check_security_advisories), ('MCP Server Security', _check_mcp_security),
     ('Python Environment', _check_python_environment), ('SSL / CA Certificates', _check_certificates),
-    ('Required Packages', _check_required_packages), ('Configuration Files', _check_env_file),
+    ('Required Packages', _check_required_packages),
+    ('Installed Package Metadata', _check_installed_distributions),
+    ('Configuration Files', _check_env_file),
     (None, _check_config_file), (None, _check_config_drift),
     ('xAI Model Retirement (May 15, 2026)', _check_xai_retirement),
     ('Plugin import paths (removed Sep 14, 2026)', _check_plugin_compat), ('Auth Providers', _check_auth_providers),
