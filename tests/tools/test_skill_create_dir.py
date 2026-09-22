@@ -14,7 +14,12 @@ import pytest
 
 @pytest.fixture
 def isolated_home(tmp_path, monkeypatch):
-    """Fresh HERMES_HOME with an empty local skills dir."""
+    """Fresh HERMES_HOME with an empty local skills dir.
+
+    Also patches the authority layer to allow skill writes by default —
+    tests under this module exercise the create_dir routing, not the
+    authority profile, so production-deny would just add noise.
+    """
     home = tmp_path / ".hermes"
     (home / "skills").mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -29,6 +34,8 @@ def isolated_home(tmp_path, monkeypatch):
     import tools.skill_manager_tool as smt
     monkeypatch.setattr(skills_tool, "SKILLS_DIR", home / "skills")
     monkeypatch.setattr(smt, "SKILLS_DIR", home / "skills")
+    monkeypatch.setattr("hermes_cli.authority.allows", lambda action: True)
+    monkeypatch.setattr("hermes_cli.authority.log_action", lambda *a, **kw: None)
     yield home
     su._external_dirs_cache_clear()
 

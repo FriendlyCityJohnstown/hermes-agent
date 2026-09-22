@@ -317,6 +317,76 @@ def _resolve_supporting_file(skill_dir: Path, file_path: str):
     return (None, _err(err)) if err else (target, None)
 
 
+# Map each skill_manage action to the authority-action key that gates it.
+# `delete` / `remove_file` are intentionally absent: they are not in
+# PRINCIPAL_ALLOWS, and a delete would bypass the audit + per-turn
+# approval surface that the principal grant is supposed to log through.
+# `create` maps to skill_create; everything that mutates an existing skill
+# (edit, patch, write_file) maps to skill_modify.
+_SKILL_AUTHORITY_ACTIONS = {
+    "create": "skill_create",
+    "edit": "skill_modify",
+    "patch": "skill_modify",
+    "write_file": "skill_modify",
+}
+
+
+def _authority_skill_gate(action: str, name: str) -> Optional[str]:
+    """Authority-profile gate on skill writes.
+
+    Production profile (default): skill authoring is denied under SOUL.md
+    hard rules — return an error string that names the action AND tells the
+    operator how to enable principal mode.
+
+    Principal profile: allow, and append an audit entry so the write is
+    recoverable (per spec: "Audit log entry is recorded under both
+    profiles when the action is attempted (denied attempts are also
+    logged for principal, so a misuse is recoverable)."). The deny-path
+    audit is what makes "I did not actually create this skill" answerable
+    on the principal profile — a misuse that lands under production
+    still leaves a trail.
+
+    Returns ``None`` to allow the write, else an error string the caller
+    surfaces verbatim. Fails closed: if the authority module cannot be
+    imported, the action is denied (production-style), since the whole
+    point of the profile system is that "unknown state" cannot be used
+    to bypass it.
+    """
+    auth_action = _SKILL_AUTHORITY_ACTIONS.get(action)
+    if auth_action is None:  # delete / remove_file are ungated here; caller handles them
+        return None
+    try:
+        from hermes_cli import authority
+    except (ImportError, AttributeError):
+        # Authority module unavailable — fail closed. ``AttributeError`` covers
+        # the case where Python's import machinery resolved ``hermes_cli.authority``
+        # as a namespace-package shim instead of the real module (the shim has no
+        # ``authority`` attribute). Mirrors file_tools_write_guards for an absent
+        # authority layer.
+        return (
+            f"Refusing skill {action} '{name}': authority profile is unavailable. "
+            "Set authority_profile: principal in config.yaml to enable skill writes."
+        )
+    try:
+        allowed = bool(authority.allows(auth_action))
+    except Exception:  # noqa: BLE001 — unknown authority state must deny
+        allowed = False
+    # Log every gate decision (allow + deny) so the audit trail is
+    # complete. log_action is best-effort: a filesystem failure there does
+    # not block the gate, but a deny still denies.
+    try:
+        authority.log_action(auth_action, target=name)
+    except Exception:
+        pass
+    if allowed:
+        return None
+    return (
+        f"Refusing skill {action} '{name}': action '{auth_action}' is denied under "
+        "the active authority profile. Set authority_profile: principal in "
+        "config.yaml (and re-read the security implications) to enable skill writes."
+    )
+
+
 def _locate_for_write(name: str, action: str, not_found_suffix: str = "", *,
                       org_guard: bool = True):
     """Find the skill; run the org-mirror (unless ``org_guard=False``) and background-review
@@ -393,6 +463,8 @@ def _create_skill(name: str, content: str, category: str = None) -> Dict[str, An
     if err := (_validate_name(name) or _validate_category(category)
                or _validate_frontmatter(content, new_skill=True) or _validate_content_size(content)):
         return _err(err)
+    if err := _authority_skill_gate("create", name):
+        return _err(err)
     if existing := _find_skill(name):
         return _err(f"A skill named '{name}' already exists at {existing['path']}.")
     skill_dir = _resolve_skill_dir(name, category)
@@ -419,6 +491,8 @@ def _edit_skill(name: str, content: str) -> Dict[str, Any]:
     """Replace the SKILL.md of any existing skill (full rewrite)."""
     if err := _validate_frontmatter(content) or _validate_content_size(content):
         return _err(err)
+    if err := _authority_skill_gate("edit", name):
+        return _err(err)
     skill_dir, guard = _locate_for_write(name, "edit")
     # SKILL.md always exists here (_find_skill requires it), so a blocked scan restores it.
     if guard := guard or _guarded_write(name, skill_dir, skill_dir / "SKILL.md", "edit", "SKILL.md", content):
@@ -442,6 +516,8 @@ def _patch_skill(name: str, old_string: str, new_string: str, file_path: str = N
             "action='write_file' — that rewrites the entire file and destroys unrelated content.")
     if new_string is None:
         return _err("new_string is required for 'patch'. Use an empty string to delete matched text.")
+    if err := _authority_skill_gate("patch", name):
+        return _err(err)
     # No old_string == new_string guard here: fuzzy_find_and_replace rejects that with a
     # richer error (file_preview) this layer cannot produce.
     skill_dir, guard = _locate_for_write(name, "patch")
@@ -532,8 +608,10 @@ def _write_file(name: str, file_path: str, file_content: str) -> Dict[str, Any]:
         return _err("file_content is required.")
     if (content_bytes := len(file_content.encode("utf-8"))) > MAX_SKILL_FILE_BYTES:
         return _err(f"File content is {content_bytes:,} bytes (limit: {MAX_SKILL_FILE_BYTES:,} "
-                    f"bytes / 1 MiB). Consider splitting into smaller files.")
+                    "bytes / 1 MiB). Consider splitting into smaller files.")
     if err := _validate_content_size(file_content, label=file_path):
+        return _err(err)
+    if err := _authority_skill_gate("write_file", name):
         return _err(err)
     skill_dir, guard = _locate_for_write(name, "write_file", " Create it first with action='create'.")
     if guard:

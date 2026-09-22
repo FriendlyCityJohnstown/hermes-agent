@@ -18,11 +18,18 @@ from tools.skill_manager_tool import (
 
 @pytest.fixture(autouse=True)
 def isolate_skills(tmp_path, monkeypatch):
-    """Redirect SKILLS_DIR to a temp directory."""
+    """Redirect SKILLS_DIR to a temp directory.
+
+    Also patches the authority layer to allow skill writes by default —
+    tests under this module exercise the size / limit gates, not the
+    authority profile, so production-deny would just add noise.
+    """
     skills_dir = tmp_path / "skills"
     skills_dir.mkdir()
     monkeypatch.setattr("tools.skill_manager_tool.SKILLS_DIR", skills_dir)
     monkeypatch.setattr("tools.skills_tool.SKILLS_DIR", skills_dir)
+    monkeypatch.setattr("hermes_cli.authority.allows", lambda action: True)
+    monkeypatch.setattr("hermes_cli.authority.log_action", lambda *a, **kw: None)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     return skills_dir
 

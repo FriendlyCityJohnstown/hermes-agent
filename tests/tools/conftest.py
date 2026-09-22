@@ -70,6 +70,27 @@ def _clear_web_result_cache():
     search_memo.clear()
 
 
+@pytest.fixture(autouse=True)
+def _authority_default_allow():
+    """DISABLED — moved authority opt-in into per-test fixtures.
+
+    Originally this fixture patched ``authority.allows`` to ``lambda: True``
+    for every test under tests/tools/. It caused cross-directory test
+    pollution when developers ran `pytest tests/tools/... tests/hermes_cli/...`
+    together: pytest loads all sibling conftest.py files at collection time,
+    so this autouse fixture affected hermes_cli tests too, masking real
+    authority-profile behavior there.
+
+    The right fix is local: opt-in authority patching lives in fixtures
+    that already redirect skill paths (e.g. ``_skill_dir``,
+    ``_two_roots``, ``isolate_skills`` in test_skill_size_limits.py).
+    Tests that exercise the authority gate directly
+    (``TestAuthoritySkillGate`` in test_skill_manager_tool.py) opt OUT by
+    using ``authority_allows=False`` on the ``_skill_dir`` fixture.
+    """
+    yield
+
+
 def register_all_web_providers():
     """Register all bundled web-search providers into the global registry.
 

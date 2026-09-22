@@ -31,9 +31,25 @@ class TestSkillManageBatch(unittest.TestCase):
         import tools.skill_manager_tool as smt
         importlib.reload(smt)
         self.smt = smt
+        # Patch the authority layer so the skill_create / skill_modify gate
+        # does not deny these tests' writes (production-deny default). The
+        # gate itself has dedicated tests in TestAuthoritySkillGate.
+        import hermes_cli.authority as _auth
+        self._real_allows = _auth.allows
+        self._real_log_action = _auth.log_action
+        _auth.allows = lambda action: True
+        _auth.log_action = lambda *a, **kw: None
 
     def tearDown(self):
         shutil.rmtree(self.home, ignore_errors=True)
+        # Restore authority.allows / log_action so this test class doesn't
+        # leak into sibling tests in the same pytest process.
+        try:
+            import hermes_cli.authority as _auth
+            _auth.allows = self._real_allows
+            _auth.log_action = self._real_log_action
+        except Exception:
+            pass
 
     def _call(self, name, ops):
         # Inject the per-op name (tests were written per-skill; the
