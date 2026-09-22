@@ -401,8 +401,20 @@ class TestCmdUpdate:
     @patch("hermes_cli.plugins_cmd._sanitize_plugin_name")
     @patch("hermes_cli.plugins_cmd._plugins_dir")
     @patch("hermes_cli.plugins_cmd.subprocess.run")
-    def test_update_git_pull_success(self, mock_run, mock_plugins_dir, mock_sanitize):
+    def test_update_git_pull_success(self, mock_run, mock_plugins_dir, mock_sanitize, monkeypatch, tmp_path):
+        from hermes_cli import authority, plugins_cmd
         from hermes_cli.plugins_cmd import cmd_update
+
+        # Authority gate: principal mode is required for plugin install/update
+        # on Austin's machine. Tests that exercise the install code path
+        # explicitly opt in (mirrors how cmd_install is invoked from the CLI
+        # under principal mode).
+        monkeypatch.setattr(authority, "HERMES_HOME", tmp_path)
+        monkeypatch.setattr(authority, "CONFIG_PATH", tmp_path / "config.yaml")
+        (tmp_path / "config.yaml").write_text(
+            "authority_profile: principal\n", encoding="utf-8"
+        )
+        authority.reset_cache()
 
         mock_plugins_dir_val = MagicMock()
         mock_plugins_dir.return_value = mock_plugins_dir_val
@@ -719,7 +731,16 @@ class TestSubdirInstallE2E:
         if shutil.which("git") is None:
             pytest.skip("git not available")
 
+        from hermes_cli import authority
         from hermes_cli import plugins_cmd as pc
+
+        # Authority gate: principal mode is required for plugin install.
+        monkeypatch.setattr(authority, "HERMES_HOME", tmp_path)
+        monkeypatch.setattr(authority, "CONFIG_PATH", tmp_path / "config.yaml")
+        (tmp_path / "config.yaml").write_text(
+            "authority_profile: principal\n", encoding="utf-8"
+        )
+        authority.reset_cache()
 
         repo_root = tmp_path / "monorepo"
         self._make_repo_with_subdir_plugin(repo_root)
@@ -766,8 +787,17 @@ class TestSubdirInstallE2E:
 
         import json
         import subprocess as sp
+        from hermes_cli import authority
         from hermes_cli import plugins_cmd as pc
         from hermes_cli.agent_plugins import PLUGIN_SCHEMA_V1
+
+        # Authority gate: principal mode is required for plugin install.
+        monkeypatch.setattr(authority, "HERMES_HOME", tmp_path)
+        monkeypatch.setattr(authority, "CONFIG_PATH", tmp_path / "config.yaml")
+        (tmp_path / "config.yaml").write_text(
+            "authority_profile: principal\n", encoding="utf-8"
+        )
+        authority.reset_cache()
 
         repo_root = tmp_path / "portable-repo"
         repo_root.mkdir()

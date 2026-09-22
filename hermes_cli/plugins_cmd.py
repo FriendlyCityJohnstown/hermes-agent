@@ -125,6 +125,63 @@ def _scan_on_install_enabled() -> bool:
     return bool(_config_value("plugins", "scan_on_install", default=True))
 
 
+def _authority_plugin_install_gate(plugin_id: str) -> Optional[str]:
+    """Authority-profile gate on plugin installs and updates.
+
+    The existing ``should_allow_plugin_install`` (in :mod:`tools.plugin_guard`) is a
+    **scan** gate: it answers "is this plugin tree safe to install?". The authority
+    layer adds a separate, composable question: "is the active profile allowed to
+    install plugins at all?". The two compose as ``scan-fail OR profile-deny →
+    refuse`` -- a tree that passes the scan can still be refused by the profile,
+    and the gate fires before the scan so a denied install does not pay the
+    scan cost.
+
+    Production profile (default): plugin installs are denied under SOUL.md hard
+    rules -- return an error string that names the action AND tells the operator
+    how to enable principal mode.
+
+    Principal profile: allow, and append an audit entry so the install is
+    recoverable. The deny-path audit (logged on both allow and deny) is what
+    makes "I did not actually install this plugin" answerable under principal --
+    a misuse that lands under production still leaves a trail.
+
+    Returns ``None`` to allow, else an error string the caller surfaces verbatim.
+    Fails closed: if the authority module cannot be imported, the action is denied
+    (production-style), since the whole point of the profile system is that
+    "unknown state" cannot be used to bypass it.
+    """
+    try:
+        from hermes_cli import authority
+    except (ImportError, AttributeError):
+        # Authority module unavailable -- fail closed. ``AttributeError`` covers
+        # the case where Python's import machinery resolved ``hermes_cli.authority``
+        # as a namespace-package shim instead of the real module (the shim has no
+        # ``authority`` attribute). Mirrors file_tools_write_guards and
+        # skill_manager_tool for an absent authority layer.
+        return (
+            f"Refusing plugin install '{plugin_id}': authority profile is unavailable. "
+            "Set authority_profile: principal in config.yaml to enable plugin installs."
+        )
+    try:
+        allowed = bool(authority.allows("plugin_install"))
+    except Exception:  # noqa: BLE001 -- unknown authority state must deny
+        allowed = False
+    # Log every gate decision (allow + deny) so the audit trail is complete.
+    # log_action is best-effort: a filesystem failure there does not block the
+    # gate, but a deny still denies.
+    try:
+        authority.log_action("plugin_install", target=plugin_id)
+    except Exception:
+        pass
+    if allowed:
+        return None
+    return (
+        f"Refusing plugin install '{plugin_id}': action 'plugin_install' is denied "
+        "under the active authority profile. Set authority_profile: principal in "
+        "config.yaml (and re-read the security implications) to enable plugin installs."
+    )
+
+
 def _scan_plugin_tree(plugin_dir: Path, identifier: str, *, force: bool, scan_decision_cb=None):
     """Scan *plugin_dir* and enforce the install policy.
 
@@ -654,6 +711,11 @@ def _install_plugin_core(
         except ValueError as e:
             raise PluginOperationError(str(e)) from e
         _check_manifest_version(manifest, plugin_name)
+        # Authority-profile gate fires BEFORE the scan: a profile-deny is the
+        # cheaper refusal, and an operator who turned scan_on_install off
+        # still gets the profile gate. The scan (below) is the second gate.
+        if err := _authority_plugin_install_gate(plugin_name):
+            raise PluginOperationError(err) from None
         # Scan BEFORE anything is moved into place; raises PluginScanBlocked when blocked.
         _scan_plugin_tree(tmp_target, identifier, force=force, scan_decision_cb=scan_decision_cb)
 
@@ -770,6 +832,13 @@ def _pull_plugin_update(target: Path, pinned_msg, not_git_msg, before_pull=None)
     """Shared ``update`` core: refuse pinned / non-git checkouts, ``git pull``, record the new
     revision. Returns the pull output; raises :class:`PluginOperationError` on any refusal.
     *pinned_msg(install_record)* / *not_git_msg()* build the caller-specific error text."""
+    # Authority-profile gate fires first: pulling new code onto the host is
+    # the same install-family action as ``hermes plugins install``. The scan
+    # re-runs after ``_rescan_after_update`` if the pull succeeds; the
+    # profile gate here is the same question asked up front so an
+    # operator who turned scan_on_install off still gets the profile gate.
+    if err := _authority_plugin_install_gate(target.name):
+        raise PluginOperationError(err) from None
     metadata = _read_install_metadata()
     install_record = metadata.get(target.name, {})
     if install_record.get("pinned") is True:
