@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -31,8 +32,20 @@ class TestSkillManageBatch(unittest.TestCase):
         import tools.skill_manager_tool as smt
         importlib.reload(smt)
         self.smt = smt
+        # Patch the skill-modify gate (wired by t_c9b376a1) so existing
+        # batch tests exercise the operations surface, not the authority
+        # gate. The gate's own behavior is covered in
+        # tests/tools/test_skill_manager_tool.py::TestAuthorityModifyGate.
+        self._allow_authority = patch(
+            "hermes_cli.authority.allows", lambda action: True)
+        self._log_authority = patch(
+            "hermes_cli.authority.log_action", lambda *a, **kw: None)
+        self._allow_authority.start()
+        self._log_authority.start()
 
     def tearDown(self):
+        self._allow_authority.stop()
+        self._log_authority.stop()
         shutil.rmtree(self.home, ignore_errors=True)
 
     def _call(self, name, ops):

@@ -27,7 +27,13 @@ Original body.
 
 @pytest.fixture
 def ledger_env(tmp_path, monkeypatch):
-    """Isolated HERMES_HOME + skills dir for skill_manage and the ledger."""
+    """Isolated HERMES_HOME + skills dir for skill_manage and the ledger.
+
+    Patches ``hermes_cli.authority.allows`` to True so the skill-modify
+    gate (wired by t_c9b376a1) does not refuse patches/edits under the
+    default production profile. Existing ledger tests target the
+    ledger/rollback surface, not the authority gate.
+    """
     from agent import skill_utils
     from tools import skill_ledger, skill_manager_tool, skill_usage
 
@@ -39,6 +45,8 @@ def ledger_env(tmp_path, monkeypatch):
     monkeypatch.setattr(skill_usage, "get_hermes_home", lambda: home)
     monkeypatch.setattr(skill_manager_tool, "SKILLS_DIR", skills_dir)
     monkeypatch.setattr(skill_utils, "get_all_skills_dirs", lambda: [skills_dir])
+    monkeypatch.setattr("hermes_cli.authority.allows", lambda action: True)
+    monkeypatch.setattr("hermes_cli.authority.log_action", lambda *a, **kw: None)
     return {"home": home, "skills": skills_dir}
 
 

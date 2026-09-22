@@ -18,12 +18,19 @@ from tools.skill_manager_tool import (
 
 @pytest.fixture(autouse=True)
 def isolate_skills(tmp_path, monkeypatch):
-    """Redirect SKILLS_DIR to a temp directory."""
+    """Redirect SKILLS_DIR to a temp directory. The skill-modify gate
+    consults hermes_cli.authority.allows('skill_modify'); the default
+    production profile would refuse patches and write_file calls. This
+    fixture patches the authority layer to allow so existing size-limit
+    tests exercise the size checks rather than the gate.
+    """
     skills_dir = tmp_path / "skills"
     skills_dir.mkdir()
     monkeypatch.setattr("tools.skill_manager_tool.SKILLS_DIR", skills_dir)
     monkeypatch.setattr("tools.skills_tool.SKILLS_DIR", skills_dir)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("hermes_cli.authority.allows", lambda action: True)
+    monkeypatch.setattr("hermes_cli.authority.log_action", lambda *a, **kw: None)
     return skills_dir
 
 

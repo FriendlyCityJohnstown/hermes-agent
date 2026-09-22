@@ -30,11 +30,20 @@ from agent.skill_utils import (
 
 
 @contextmanager
-def _skill_dir(tmp_path):
+def _skill_dir(tmp_path, *, authority_allows: bool = True):
     """Patch both SKILLS_DIR and get_all_skills_dirs so _find_skill searches
-    only the temp directory — not the real ~/.hermes/skills/."""
+    only the temp directory — not the real ~/.hermes/skills/.
+
+    ``authority_allows`` (default True): the skill-modify gate consults
+    ``hermes_cli.authority.allows('skill_modify')`` and refuses under
+    production. Existing tests assume writes succeed, so the default patches
+    the authority layer to allow. Tests that need to exercise the production
+    profile pass ``authority_allows=False`` and see the gate's deny path.
+    """
     with patch("tools.skill_manager_tool.SKILLS_DIR", tmp_path), \
-         patch("agent.skill_utils.get_all_skills_dirs", return_value=[tmp_path]):
+         patch("agent.skill_utils.get_all_skills_dirs", return_value=[tmp_path]), \
+         patch("hermes_cli.authority.allows", lambda action: authority_allows), \
+         patch("hermes_cli.authority.log_action", lambda *a, **kw: None):
         yield
 
 
@@ -720,7 +729,9 @@ def _two_roots(local_dir: Path, external_dir: Path):
     get_all_skills_dirs() returns [local_dir, external_dir] in order."""
     with patch("tools.skill_manager_tool.SKILLS_DIR", local_dir), \
          patch("agent.skill_utils.get_all_skills_dirs",
-               return_value=[local_dir, external_dir]):
+               return_value=[local_dir, external_dir]), \
+         patch("hermes_cli.authority.allows", lambda action: True), \
+         patch("hermes_cli.authority.log_action", lambda *a, **kw: None):
         yield
 
 
@@ -1053,7 +1064,9 @@ def _curator_pass(tmp_path, *, monkeypatch):
          patch("tools.skills_tool.SKILLS_DIR", skills_root), \
          patch("agent.skill_utils.get_all_skills_dirs", return_value=[skills_root]), \
          patch("tools.skill_usage._is_curator_managed_record", return_value=True), \
-         patch("tools.skill_provenance.is_background_review", return_value=True):
+         patch("tools.skill_provenance.is_background_review", return_value=True), \
+         patch("hermes_cli.authority.allows", lambda action: True), \
+         patch("hermes_cli.authority.log_action", lambda *a, **kw: None):
         yield skills_root
 
 
@@ -1191,3 +1204,333 @@ class TestCuratorConsolidationDeleteGuard:
             assert allowed["success"] is True, allowed
 
         _reset_background_review_read_marks()
+
+
+# ---------------------------------------------------------------------------
+# Authority profile gate — production vs principal on skill MODIFY paths
+# (#t_c9b376a1). Mirrors t_46f9b118's TestAuthoritySkillGate but scoped to
+# ``edit`` / ``patch`` / ``write_file`` only; the create path lives in that
+# sibling card.
+# ---------------------------------------------------------------------------
+
+
+class TestAuthorityModifyGate:
+    """The skill-MODIFY paths (``edit``, ``patch``, ``write_file``) consult
+    ``hermes_cli.authority.allows('skill_modify')`` so production profiles
+    hard-deny and principal profiles allow with an audit log entry.
+    Deferred-caller-list (``t_9de06252/p3-fixup/deferred-caller-list.md``)
+    row ``skill_modify``; wired here so PR #109588's ``PRINCIPAL_ALLOWS``
+    entries are not aspirational.
+
+    Spec contract (from kanban task t_c9b376a1 body):
+      - Production profile: a modify attempt returns/raises an error
+        referencing the authority profile.
+      - Principal profile: the modify proceeds; an audit entry is written.
+      - Audit log entry is recorded under both profiles when the action is
+        attempted (denied attempts are also logged under production, so a
+        misuse is recoverable).
+      - Authority module unavailable fails closed.
+      - ``delete`` / ``remove_file`` are NOT consulted by this gate
+        (PRINCIPAL_ALLOWS does not contain them; the existing
+        ``_pinned_guard`` / ``_curator_consolidation_delete_guard`` already
+        gate deletes).
+    """
+
+    def test_production_denies_edit_with_authority_pointer(self, tmp_path):
+        """``action='edit'`` under production returns an error string that
+        mentions the authority profile and the action it refused. No file
+        is mutated."""
+        # Seed an existing skill (authority allows create in this fixture).
+        with _skill_dir(tmp_path, authority_allows=True), \
+             patch("hermes_cli.authority.log_action", lambda *a, **kw: None):
+            created = _create_skill("my-skill", VALID_SKILL_CONTENT)
+            assert created["success"] is True
+
+        log_calls = []
+        with _skill_dir(tmp_path, authority_allows=False), \
+             patch("hermes_cli.authority.log_action",
+                   lambda action, target=None: log_calls.append((action, target))):
+            result = _edit_skill("my-skill", VALID_SKILL_CONTENT_2)
+
+        assert result["success"] is False
+        err = result["error"]
+        assert "skill_modify" in err
+        assert "authority_profile" in err
+        assert "principal" in err
+        # Original SKILL.md preserved — the gate ran before the file write.
+        content = (tmp_path / "my-skill" / "SKILL.md").read_text(encoding="utf-8")
+        assert "Do the thing." in content
+        # Audit entry was still written — production denies are logged.
+        assert log_calls == [("skill_modify", "my-skill")]
+
+    def test_production_denies_patch_with_authority_pointer(self, tmp_path):
+        """``action='patch'`` under production is denied via skill_modify."""
+        with _skill_dir(tmp_path, authority_allows=True), \
+             patch("hermes_cli.authority.log_action", lambda *a, **kw: None):
+            created = _create_skill("my-skill", VALID_SKILL_CONTENT)
+            assert created["success"] is True
+
+        log_calls = []
+        with _skill_dir(tmp_path, authority_allows=False), \
+             patch("hermes_cli.authority.log_action",
+                   lambda action, target=None: log_calls.append((action, target))):
+            result = _patch_skill("my-skill", "Do the thing.", "Do the new thing.")
+
+        assert result["success"] is False
+        assert "skill_modify" in result["error"]
+        # Patch did not touch the file.
+        content = (tmp_path / "my-skill" / "SKILL.md").read_text(encoding="utf-8")
+        assert "Do the thing." in content
+        # Audit entry recorded.
+        assert ("skill_modify", "my-skill") in log_calls
+
+    def test_production_denies_write_file_with_authority_pointer(self, tmp_path):
+        """``action='write_file'`` under production is denied via skill_modify."""
+        with _skill_dir(tmp_path, authority_allows=True), \
+             patch("hermes_cli.authority.log_action", lambda *a, **kw: None):
+            created = _create_skill("my-skill", VALID_SKILL_CONTENT)
+            assert created["success"] is True
+
+        log_calls = []
+        with _skill_dir(tmp_path, authority_allows=False), \
+             patch("hermes_cli.authority.log_action",
+                   lambda action, target=None: log_calls.append((action, target))):
+            result = _write_file(
+                "my-skill", "references/example.md", "hello\n"
+            )
+
+        assert result["success"] is False
+        assert "skill_modify" in result["error"]
+        # Supporting file was NOT created.
+        assert not (tmp_path / "my-skill" / "references" / "example.md").exists()
+        # Audit entry recorded.
+        assert ("skill_modify", "my-skill") in log_calls
+
+    def test_principal_allows_edit_and_logs(self, tmp_path):
+        """``action='edit'`` under principal profile succeeds AND the
+        authority layer was consulted (``allows`` and ``log_action``)."""
+        with _skill_dir(tmp_path, authority_allows=True), \
+             patch("hermes_cli.authority.log_action", lambda *a, **kw: None):
+            created = _create_skill("my-skill", VALID_SKILL_CONTENT)
+            assert created["success"] is True
+
+        log_calls = []
+        with _skill_dir(tmp_path, authority_allows=True), \
+             patch("hermes_cli.authority.log_action",
+                   lambda action, target=None: log_calls.append((action, target))):
+            result = _edit_skill("my-skill", VALID_SKILL_CONTENT_2)
+
+        assert result["success"] is True, result
+        content = (tmp_path / "my-skill" / "SKILL.md").read_text(encoding="utf-8")
+        assert "Updated description." in content
+        # The audit trail is complete on the principal profile — allow
+        # path is logged, not just deny.
+        assert ("skill_modify", "my-skill") in log_calls
+
+    def test_principal_allows_patch_and_logs(self, tmp_path):
+        """``action='patch'`` under principal profile succeeds AND logs."""
+        with _skill_dir(tmp_path, authority_allows=True), \
+             patch("hermes_cli.authority.log_action", lambda *a, **kw: None):
+            created = _create_skill("my-skill", VALID_SKILL_CONTENT)
+            assert created["success"] is True
+
+        log_calls = []
+        with _skill_dir(tmp_path, authority_allows=True), \
+             patch("hermes_cli.authority.log_action",
+                   lambda action, target=None: log_calls.append((action, target))):
+            result = _patch_skill("my-skill", "Do the thing.", "Do the new thing.")
+
+        assert result["success"] is True, result
+        content = (tmp_path / "my-skill" / "SKILL.md").read_text(encoding="utf-8")
+        assert "Do the new thing." in content
+        assert ("skill_modify", "my-skill") in log_calls
+
+    def test_principal_allows_write_file_and_logs(self, tmp_path):
+        """``action='write_file'`` under principal profile succeeds AND logs."""
+        with _skill_dir(tmp_path, authority_allows=True), \
+             patch("hermes_cli.authority.log_action", lambda *a, **kw: None):
+            created = _create_skill("my-skill", VALID_SKILL_CONTENT)
+            assert created["success"] is True
+
+        log_calls = []
+        with _skill_dir(tmp_path, authority_allows=True), \
+             patch("hermes_cli.authority.log_action",
+                   lambda action, target=None: log_calls.append((action, target))):
+            result = _write_file(
+                "my-skill", "references/example.md", "hello\n"
+            )
+
+        assert result["success"] is True, result
+        assert (tmp_path / "my-skill" / "references" / "example.md").exists()
+        assert ("skill_modify", "my-skill") in log_calls
+
+    def test_gate_runs_before_name_validation(self, tmp_path):
+        """The gate fires BEFORE ``_locate_for_write``'s name validation, so
+        a bad name is refused with the authority pointer (rather than the
+        validation error). This is the safer ordering — the audit log
+        captures every denied attempt, including those with malformed
+        input. The audit trail is therefore complete: every gate decision
+        is logged, never swallowed by a downstream validator."""
+        log_calls = []
+        with _skill_dir(tmp_path, authority_allows=False), \
+             patch("hermes_cli.authority.log_action",
+                   lambda action, target=None: log_calls.append((action, target))):
+            result = _edit_skill("invalid name with spaces", VALID_SKILL_CONTENT)
+
+        assert result["success"] is False
+        # Authority error, not the validation error — gate ran first.
+        assert "skill_modify" in result["error"]
+        assert "authority_profile" in result["error"]
+        # The audit log records the denied attempt even though the input
+        # was malformed.
+        assert ("skill_modify", "invalid name with spaces") in log_calls
+
+    def test_authority_module_missing_fails_closed(self, tmp_path):
+        """When ``hermes_cli.authority`` cannot be imported (the
+        module-unavailable case), the gate falls back to a deny that
+        mirrors the production profile — fail closed."""
+        import sys as _sys
+        # Force the gate's ``from hermes_cli import authority`` to fail.
+        # Setting ``sys.modules['hermes_cli.authority'] = None`` makes
+        # Python's import machinery raise ``ModuleNotFoundError`` on any
+        # subsequent ``from hermes_cli import authority`` attempt.
+        original_authority = _sys.modules.get("hermes_cli.authority")
+        _sys.modules["hermes_cli.authority"] = None
+        import importlib
+        importlib.invalidate_caches()
+        try:
+            # Patch only what we need — NOT ``_skill_dir`` (which itself
+            # patches authority.allows and would re-import the module,
+            # defeating the None trick). Direct patches keep the failure
+            # mode intact.
+            with patch("tools.skill_manager_tool.SKILLS_DIR", tmp_path), \
+                 patch("agent.skill_utils.get_all_skills_dirs",
+                       return_value=[tmp_path]):
+                # First seed a skill with the gate bypassed so we can
+                # exercise the modify path under the missing-module case.
+                # The create path consults authority too (in t_46f9b118's
+                # sibling work), so we build the directory by hand.
+                skill_dir = tmp_path / "my-skill"
+                skill_dir.mkdir()
+                (skill_dir / "SKILL.md").write_text(VALID_SKILL_CONTENT, encoding="utf-8")
+                result = _edit_skill("my-skill", VALID_SKILL_CONTENT_2)
+        finally:
+            if original_authority is not None:
+                _sys.modules["hermes_cli.authority"] = original_authority
+            else:
+                _sys.modules.pop("hermes_cli.authority", None)
+
+        assert result["success"] is False
+        assert "authority" in result["error"].lower()
+        assert "principal" in result["error"]  # tells the operator how to fix
+        # Original SKILL.md preserved.
+        content = (tmp_path / "my-skill" / "SKILL.md").read_text(encoding="utf-8")
+        assert "Do the thing." in content
+
+    def test_authority_allows_raising_does_not_crash(self, tmp_path):
+        """If ``authority.allows`` raises (e.g. malformed config), the
+        gate must DENY without propagating the exception."""
+        def boom(action):
+            raise RuntimeError("authority backend unavailable")
+
+        # Seed a skill under the normal authority.
+        with _skill_dir(tmp_path, authority_allows=True), \
+             patch("hermes_cli.authority.log_action", lambda *a, **kw: None):
+            created = _create_skill("my-skill", VALID_SKILL_CONTENT)
+            assert created["success"] is True
+
+        # Now flip authority to raise.
+        with _skill_dir(tmp_path), \
+             patch("hermes_cli.authority.allows", side_effect=boom), \
+             patch("hermes_cli.authority.log_action", lambda *a, **kw: None):
+            result = _edit_skill("my-skill", VALID_SKILL_CONTENT_2)
+
+        assert result["success"] is False
+        # The gate's own error message must still surface — the crash is
+        # swallowed, the operator gets actionable guidance.
+        assert "principal" in result["error"]
+
+    def test_authority_profile_toggle_round_trip(self, tmp_path):
+        """Regression: flipping between production and principal in the
+        same tmp tree flips the gate's verdict cleanly. Acceptance
+        criterion's "flips between production and principal in tmp
+        config and asserts the modify path gates correctly" test."""
+        # Production first: edit refused.
+        with _skill_dir(tmp_path, authority_allows=True), \
+             patch("hermes_cli.authority.log_action", lambda *a, **kw: None):
+            created = _create_skill("my-skill", VALID_SKILL_CONTENT)
+            assert created["success"] is True
+
+        with _skill_dir(tmp_path, authority_allows=False), \
+             patch("hermes_cli.authority.log_action", lambda *a, **kw: None):
+            denied = _edit_skill("my-skill", VALID_SKILL_CONTENT_2)
+            assert denied["success"] is False
+            assert "skill_modify" in denied["error"]
+
+        # Same tmp_path, flip to principal: edit allowed.
+        with _skill_dir(tmp_path, authority_allows=True), \
+             patch("hermes_cli.authority.log_action", lambda *a, **kw: None):
+            allowed = _edit_skill("my-skill", VALID_SKILL_CONTENT_2)
+            assert allowed["success"] is True
+            content = (tmp_path / "my-skill" / "SKILL.md").read_text(encoding="utf-8")
+            assert "Updated description." in content
+
+        # Same tmp_path, back to production: patch refused.
+        with _skill_dir(tmp_path, authority_allows=False), \
+             patch("hermes_cli.authority.log_action", lambda *a, **kw: None):
+            denied_patch = _patch_skill("my-skill", "Step 1: Do the thing.",
+                                         "Step 1: Do the production thing.")
+            assert denied_patch["success"] is False
+            assert "skill_modify" in denied_patch["error"]
+
+    def test_delete_is_not_gated_by_skill_authority(self, tmp_path):
+        """The deferred-caller-list maps only ``skill_modify`` to the
+        authority layer in this card (``skill_create`` is wired in
+        t_46f9b118's sibling work). ``delete`` is NOT in PRINCIPAL_ALLOWS
+        — so it must NOT consult the authority gate, because adding it
+        would mean production can never delete a skill, which the
+        existing delete guards (``_pinned_guard``,
+        ``_curator_consolidation_delete_guard``) already cover."""
+        with _skill_dir(tmp_path, authority_allows=True), \
+             patch("hermes_cli.authority.log_action", lambda *a, **kw: None):
+            created = _create_skill("my-skill", VALID_SKILL_CONTENT)
+            assert created["success"] is True
+
+        allows_calls = []
+        log_calls = []
+        # Force allows() to deny EVERY action — production-on-everything.
+        # Delete should still proceed (up to its own guards), proving it
+        # does not consult the authority gate.
+        with _skill_dir(tmp_path, authority_allows=False), \
+             patch("hermes_cli.authority.allows",
+                   lambda action: allows_calls.append(action) or False), \
+             patch("hermes_cli.authority.log_action",
+                   lambda action, target=None: log_calls.append((action, target))):
+            result = _delete_skill("my-skill")
+
+        assert result["success"] is True, result
+        # Delete did not call allows() for the modify actions.
+        assert "skill_modify" not in allows_calls
+        # No skill_modify log entry was emitted for the delete.
+        assert not any(action == "skill_modify" for action, _ in log_calls)
+
+    def test_remove_file_is_not_gated_by_skill_authority(self, tmp_path):
+        """Same regression for ``remove_file``: not in PRINCIPAL_ALLOWS,
+        so it must not consult the authority gate."""
+        with _skill_dir(tmp_path, authority_allows=True), \
+             patch("hermes_cli.authority.log_action", lambda *a, **kw: None):
+            created = _create_skill("my-skill", VALID_SKILL_CONTENT)
+            assert created["success"] is True
+            written = _write_file("my-skill", "references/example.md", "hi\n")
+            assert written["success"] is True
+
+        allows_calls = []
+        with _skill_dir(tmp_path, authority_allows=False), \
+             patch("hermes_cli.authority.allows",
+                   lambda action: allows_calls.append(action) or False), \
+             patch("hermes_cli.authority.log_action", lambda *a, **kw: None):
+            result = _remove_file("my-skill", "references/example.md")
+
+        assert result["success"] is True, result
+        # remove_file did not consult the gate.
+        assert "skill_modify" not in allows_calls

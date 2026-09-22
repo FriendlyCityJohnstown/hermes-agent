@@ -173,6 +173,13 @@ class TestOrgSkillsAreEditableInPlace:
         monkeypatch.setattr(
             _sku, "get_all_skills_dirs", lambda: [skills], raising=True
         )
+        # Patch the skill-modify gate (wired by t_c9b376a1) so existing
+        # org-skill tests exercise the org-routing surface, not the
+        # authority gate. Production-profile defaults would refuse patches
+        # here and the org tests would never exercise the org-mirror
+        # behavior they actually test.
+        monkeypatch.setattr("hermes_cli.authority.allows", lambda action: True)
+        monkeypatch.setattr("hermes_cli.authority.log_action", lambda *a, **kw: None)
         return smt, skills, d
 
     def test_patch_is_allowed_and_applied(self, tmp_path, monkeypatch):

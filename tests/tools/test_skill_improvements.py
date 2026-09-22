@@ -41,6 +41,11 @@ class TestFuzzyPatchSkill:
         skills_dir.mkdir()
         monkeypatch.setattr("tools.skill_manager_tool.SKILLS_DIR", skills_dir)
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        # Patch the skill-modify gate (wired by t_c9b376a1) so existing
+        # fuzzy-patch tests exercise the fuzzy-matching surface, not the
+        # authority gate.
+        monkeypatch.setattr("hermes_cli.authority.allows", lambda action: True)
+        monkeypatch.setattr("hermes_cli.authority.log_action", lambda *a, **kw: None)
         self.skills_dir = skills_dir
 
     def test_exact_match_still_works(self):
