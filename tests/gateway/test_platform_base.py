@@ -1288,6 +1288,24 @@ class TestMediaDeliveryWindowsSystemPaths:
         )
 
     @pytest.mark.skipif(os.name != "nt", reason="Windows-only denylist entries")
+    @pytest.mark.parametrize("env_name", ["SystemRoot", "ProgramData"])
+    def test_controlled_windows_system_root_is_refused_end_to_end(
+        self, tmp_path, monkeypatch, env_name
+    ):
+        """Configured Windows system roots are denied by the real guard."""
+        import gateway.platforms.base as base
+
+        root = tmp_path / env_name
+        secret = root / "sensitive.bin"
+        root.mkdir()
+        secret.write_bytes(b"sensitive")
+        monkeypatch.setenv(env_name, str(root))
+        monkeypatch.setattr(base, "MEDIA_DELIVERY_SAFE_ROOTS", ())
+        monkeypatch.delenv("HERMES_MEDIA_DELIVERY_STRICT", raising=False)
+
+        assert base.validate_media_delivery_path(str(secret)) is None
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows-only denylist entries")
     @pytest.mark.parametrize(
         "rel",
         [
@@ -1314,6 +1332,59 @@ class TestMediaDeliveryWindowsSystemPaths:
         )
 
     @pytest.mark.skipif(os.name != "nt", reason="Windows-only denylist entries")
+    @pytest.mark.parametrize(
+        ("env_name", "subpath"),
+        [
+            ("APPDATA", ("Microsoft", "Credentials")),
+            ("APPDATA", ("Microsoft", "Protect")),
+            ("APPDATA", ("Microsoft", "Crypto")),
+            ("LOCALAPPDATA", ("Microsoft", "Credentials")),
+            ("LOCALAPPDATA", ("Microsoft", "Vault")),
+        ],
+    )
+    def test_redirected_windows_credential_store_is_refused(
+        self, tmp_path, monkeypatch, env_name, subpath
+    ):
+        """Known-folder redirection must not bypass the Windows denylist."""
+        import gateway.platforms.base as base
+
+        # Keep the synthetic profile and redirected known folder disjoint.
+        # This proves the env-derived path rather than the normal
+        # %USERPROFILE%\\AppData fallback is doing the denial.
+        fake_home = tmp_path / "profile"
+        redirected_root = tmp_path / env_name.lower()
+        secret = redirected_root.joinpath(*subpath, "secret.bin")
+        secret.parent.mkdir(parents=True)
+        secret.write_bytes(b"credential")
+        fake_home.mkdir()
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("USERPROFILE", str(fake_home))
+        monkeypatch.setenv(env_name, str(redirected_root))
+        monkeypatch.setattr(base, "MEDIA_DELIVERY_SAFE_ROOTS", ())
+        monkeypatch.delenv("HERMES_MEDIA_DELIVERY_STRICT", raising=False)
+
+        assert base.validate_media_delivery_path(str(secret)) is None
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows-only denylist entries")
+    def test_redirected_local_appdata_temp_remains_deliverable(self, tmp_path, monkeypatch):
+        """The redirected local AppData root is not denied wholesale."""
+        import gateway.platforms.base as base
+
+        fake_home = tmp_path / "profile"
+        redirected_root = tmp_path / "local-appdata"
+        artifact = redirected_root / "Temp" / "generated.png"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_bytes(b"png")
+        fake_home.mkdir()
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("USERPROFILE", str(fake_home))
+        monkeypatch.setenv("LOCALAPPDATA", str(redirected_root))
+        monkeypatch.setattr(base, "MEDIA_DELIVERY_SAFE_ROOTS", ())
+        monkeypatch.delenv("HERMES_MEDIA_DELIVERY_STRICT", raising=False)
+
+        assert base.validate_media_delivery_path(str(artifact)) == str(artifact.resolve())
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows-only denylist entries")
     def test_system_file_is_refused_end_to_end(self, monkeypatch):
         """The guard itself, not just the denylist, must refuse a system file."""
         monkeypatch.setattr(
@@ -1325,4 +1396,21 @@ class TestMediaDeliveryWindowsSystemPaths:
         probe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "win.ini")
         if not os.path.exists(probe):
             pytest.skip("win.ini not present on this host")
+        assert base.validate_media_delivery_path(probe) is None
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows-only denylist entries")
+    def test_case_variant_system_file_is_refused_end_to_end(self, monkeypatch):
+        """An existing case variant of a Windows system path is still denied."""
+        monkeypatch.setattr(
+            "gateway.platforms.base.MEDIA_DELIVERY_SAFE_ROOTS", ()
+        )
+        monkeypatch.delenv("HERMES_MEDIA_DELIVERY_STRICT", raising=False)
+        import gateway.platforms.base as base
+
+        root = os.environ.get("SystemRoot")
+        if not root:
+            pytest.skip("SystemRoot is not set on this host")
+        probe = os.path.join(root.upper(), "WIN.INI")
+        if not os.path.isfile(probe):
+            pytest.skip("case-variant win.ini not present on this host")
         assert base.validate_media_delivery_path(probe) is None
