@@ -131,7 +131,10 @@ meaningful:
    `requires_hermes` is its only floor: set one when the package needs a recent
    Hermes (a server declaration key an older release ignores). `version` matches the
    pinned code, and Python dependencies resolve under Hermes's core constraints
-   (`hermes plugins validate --install-deps` is what CI runs).
+   (`hermes plugins validate --install-deps` is what CI runs, on the PR's own Hermes;
+   for an entry whose `requires_hermes` excludes that Hermes, such as a cap below it,
+   only the capability probe that imports the plugin may fail there, and every other
+   check still has to pass).
 15. **No skins or forks of bundled plugins.** A change to a bundled plugin is a
    PR against `hermes-agent`, not a competing listing, and vendor-lookalike skins
    are not listed under Nous branding.
@@ -266,6 +269,13 @@ enables it automatically:
   `default: true` (the validator refuses it elsewhere and Hermes ignores it on
   any other tier). Homes with `security.allow_lazy_installs: false` (or
   `HERMES_DISABLE_LAZY_INSTALLS=1`) fetch nothing.
+- **Platforms leaving core:** a `category: platform` default named after a
+  platform the running core still bundles (`plugins/platforms/<name>`) is not
+  installed by default on that core, since such a plugin stands down there. It
+  becomes a default on the first core that drops the platform. Cores released
+  before this rule install it anyway, so until they age out, hold such an entry
+  at `default: false` (or give it a `requires_hermes` floor) until the removal
+  ships.
 
 `version`, `image`, `screenshots` and `readme` are cosmetic: none is parsed or
 used to pick what installs. The sha stays the release; bump `version` in the
