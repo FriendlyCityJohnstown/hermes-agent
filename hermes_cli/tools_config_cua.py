@@ -169,7 +169,7 @@ def _ps_single_quote(value: str) -> str:
 
 
 def _cua_driver_autostart_registered_windows(binary: Optional[str] = None) -> bool:
-    """A task targeting a previous PM version is not a ready registration."""
+    """Check for an enabled logon task targeting the selected executable."""
     if sys.platform != "win32":
         return False
     from defusedxml import ElementTree as SafeET  # call-time: an old process's env may predate the dependency
@@ -186,6 +186,9 @@ def _cua_driver_autostart_registered_windows(binary: Optional[str] = None) -> bo
             return False
         # Parse bytes: schtasks' XML declaration carries the output encoding.
         task = SafeET.fromstring(result.stdout)
+        enabled = task.findtext(".//{*}Settings/{*}Enabled", default="true")
+        if enabled.strip().lower() not in ("true", "1"):
+            return False
         commands = task.findall(".//{*}Exec/{*}Command")
         return any(os.path.normcase((node.text or "").strip().strip('"')) == os.path.normcase(binary)
                    for node in commands)

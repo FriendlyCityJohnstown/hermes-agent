@@ -1110,11 +1110,21 @@ def _refresh_cua_driver_after_update() -> None:
     if pm.installed_package("cua-driver", allow_outdated=True) is None:
         return
     if sys.platform == "win32":
-        # The scheduled task targets a versioned binary. Selecting a new pin
-        # without re-registering leaves it stale; registration requires UAC.
-        print("\n→ Windows cua-driver refresh deferred (autostart registration requires UAC).")
-        print("  Run `hermes computer-use install --upgrade` in an interactive terminal.")
-        return
+        from hermes_cli.tools_config_cua import (
+            _cua_autostart_opt_in,
+            _cua_driver_autostart_registered_windows,
+        )
+
+        current = pm.installed_package("cua-driver")
+        if _cua_autostart_opt_in():
+            # Selecting a new version would leave a versioned task stale.
+            if current is None or current.binary is None or not _cua_driver_autostart_registered_windows(
+                    str(current.binary)):
+                print("\n→ Windows cua-driver refresh deferred (autostart registration requires UAC).")
+                print("  Run `hermes computer-use install --upgrade` in an interactive terminal.")
+            return
+        if current is not None:
+            return
     print("\n→ Preparing pinned cua-driver (Computer Use)...")
     if sys.platform == "darwin":
         # PM preserves the signed app; setup validates and registers its new path
@@ -1152,6 +1162,12 @@ def _install_default_tools_after_update() -> None:
             with suppress(pm.InstallError, OSError):
                 pm.ensure(name, explicit=True, verify=False)
             continue
+        if sys.platform == "win32" and name == "cua-driver":
+            from hermes_cli.tools_config_cua import _cua_autostart_opt_in
+
+            # Preserve an existing install when the logon task requires an interactive upgrade.
+            if _cua_autostart_opt_in() and pm.installed_package(name, allow_outdated=True) is not None:
+                continue
         print(f"\n→ Installing {name} (default tool; opt out with `hermes pm install --without {name}`)...")
         try:
             pm.ensure(name, explicit=True)

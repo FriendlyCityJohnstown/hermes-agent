@@ -2,10 +2,13 @@
 
 from types import SimpleNamespace
 from unittest.mock import Mock
+from xml.sax.saxutils import escape
 
 import pytest
 
 import pm
+from pm import defaults as pm_defaults
+from pm import install as pm_install
 from hermes_cli import tools_config_cua as setup
 from hermes_cli import update_cmd_maint as update
 
@@ -52,20 +55,78 @@ def test_linux_refresh_reconciles_installed_pin(refresh):
 
 
 @pytest.mark.platforms("windows")
-def test_windows_refresh_defers_pin_and_uac_to_explicit_setup(refresh, monkeypatch, capsys):
-    """Keep the task's versioned executable selected until interactive re-registration."""
-    _, ensure = refresh
+@pytest.mark.parametrize("pin_current,autostart,task,install,notice", [
+    pytest.param(True, False, None, False, False, id="current-on-demand"),
+    pytest.param(False, False, None, True, False, id="outdated-on-demand"),
+    pytest.param(True, True, "current", False, False, id="current-matching-task"),
+    pytest.param(True, True, "stale", False, True, id="current-stale-task"),
+    pytest.param(True, True, "disabled", False, True, id="current-disabled-task"),
+    pytest.param(True, True, None, False, True, id="current-missing-task"),
+    pytest.param(False, True, "stale", False, True, id="outdated-autostart"),
+])
+def test_windows_refresh_defers_only_when_autostart_needs_setup(
+    refresh, monkeypatch, capsys, tmp_path, pin_current, autostart, task, install, notice,
+):
+    lookup, ensure = refresh
+    current = SimpleNamespace(binary=tmp_path / "current" / "cua-driver.exe")
+    old = SimpleNamespace(binary=tmp_path / "old" / "cua-driver.exe")
+
+    def installed_package(name, *, allow_outdated=False):
+        assert name == "cua-driver"
+        if pin_current:
+            return current
+        return old if allow_outdated else None
+
+    def query_task(command, **kwargs):
+        assert autostart, "on-demand mode should not query the scheduled task"
+        assert command == ["schtasks.exe", "/Query", "/TN", "cua-driver-serve", "/XML"]
+        if task is None:
+            return SimpleNamespace(returncode=1, stdout=b"", stderr=b"")
+        binary = old.binary if task == "stale" else current.binary
+        enabled = "false" if task == "disabled" else "true"
+        xml = ('<?xml version="1.0" encoding="UTF-16"?>'
+               '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+               f'<Settings><Enabled>{enabled}</Enabled></Settings>'
+               f'<Actions><Exec><Command>{escape(str(binary))}</Command></Exec></Actions></Task>')
+        return SimpleNamespace(returncode=0, stdout=xml.encode("utf-16"), stderr=b"")
+
+    lookup.side_effect = installed_package
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"computer_use": {"autostart": autostart}})
+    monkeypatch.setattr(setup.subprocess, "run", query_task)
     host_setup = Mock(side_effect=AssertionError("unattended UAC"))
     monkeypatch.setattr(setup, "install_cua_driver", host_setup)
 
     update._refresh_cua_driver_after_update()
 
-    ensure.assert_not_called()
     host_setup.assert_not_called()
+    if install:
+        ensure.assert_called_once_with("cua-driver", explicit=True)
+    else:
+        ensure.assert_not_called()
     output = capsys.readouterr().out
-    assert "deferred" in output.lower()
-    assert "UAC" in output
-    assert "hermes computer-use install --upgrade" in output
+    assert ("UAC" in output) is notice
+    assert ("hermes computer-use install --upgrade" in output) is notice
+
+
+@pytest.mark.platforms("windows")
+@pytest.mark.parametrize("already_installed", [False, True])
+def test_windows_default_tools_respect_interactive_cua_refresh(
+    refresh, monkeypatch, tmp_path, already_installed,
+):
+    lookup, ensure = refresh
+    old = SimpleNamespace(binary=tmp_path / "old" / "cua-driver.exe")
+    lookup.side_effect = lambda name, *, allow_outdated=False: (
+        old if already_installed and allow_outdated and name == "cua-driver" else None
+    )
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"computer_use": {"autostart": True}})
+    monkeypatch.setattr(pm_install, "sealed", lambda: False)
+    monkeypatch.setattr(pm_install, "lazy_installs_allowed", lambda: True)
+    monkeypatch.setattr(pm_defaults, "default_packages", lambda names: ["cua-driver", "chromium"])
+
+    update._install_default_tools_after_update()
+
+    expected_tools = ["chromium"] if already_installed else ["cua-driver", "chromium"]
+    assert [call.args[0] for call in ensure.call_args_list] == expected_tools
 
 
 @pytest.mark.platforms("macos")
