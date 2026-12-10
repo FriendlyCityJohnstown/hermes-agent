@@ -1,6 +1,7 @@
-"""Machine-specific state excluded from portable home transfers."""
+"""Profile home paths and their ownership for transfers and path guards."""
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -76,3 +77,12 @@ def profile_root_entry(parts: tuple[str, ...]) -> str | None:
     if len(parts) >= 3 and parts[0] == "profiles":
         return parts[2]
     return parts[0] if parts else None
+
+
+def is_cron_run_output(rel_path: Path) -> bool:
+    """Match the timestamped reports subject to cron's output retention."""
+    parts = rel_path.parts
+    if len(parts) >= 3 and parts[0] == "profiles":
+        parts = parts[2:]
+    return (len(parts) == 4 and parts[:2] == ("cron", "output")
+            and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}\.md", parts[-1]) is not None)
